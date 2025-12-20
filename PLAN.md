@@ -75,8 +75,8 @@ provenance verification. That is a different tool.
       them: the false-positive rate, measured, not assumed
       files: t/test_srcdiff.py
       done: 20 installed Python distributions read where they live, no network
-            and nothing vendored into the repo. 5942 file comparisons, 0 HIGH,
-            0 HIGH-VENDORED, 0 MEDIUM. Lower severity: 2135 generated (all
+            and nothing vendored into the repo. 5945 file comparisons, 0 HIGH,
+            0 HIGH-VENDORED, 0 MEDIUM. Lower severity: 2138 generated (all
             .pyc, suppressed) and 151 artifact-only-data, every one of them a
             file inside a .dist-info directory. Clean-ness is re-established on
             every run: 3787 corpus files re-hashed against the publisher's own
@@ -89,10 +89,36 @@ provenance verification. That is a different tool.
             HIGH; is_code() forced False fails the two planted cases, which
             run on every invocation. Two mutations it does NOT catch are
             recorded in the harness and the README.
-      limit: the repo side is the publisher's manifest, not a git tree, because
-            no artifact-and-repository pair exists on this machine. The xz
-            fixtures remain the only place a real artifact meets a real repo.
-- [ ] 07 cache downloads on disk, so 05 and 06 do not re-fetch on every run
+      limit: the repo side is the publisher's manifest, not a git tree. The xz
+            fixtures were the only place a real artifact met a real repo until
+            item 07 made a live pair affordable on every run.
+- [x] 07 cache downloads on disk, so 05 and 06 do not re-fetch on every run
+      note: the premise was stale by the time this came up. 05 compares
+            committed fixtures and 06 reads installed distributions, so
+            neither fetched anything on a run; what re-fetched was `audit`,
+            and the README's status section claimed otherwise. So the item
+            became: cache what `audit` downloads, verify it properly, and
+            spend the cache on the measurement the suite was missing.
+      files: srcdiff.py t/test_srcdiff.py Makefile README.md
+      done: fetch() keeps every download in cache/ and re-hashes it on every
+            read. The sdist is pinned to the sha256 PyPI publishes for that
+            file; a codeload tag tarball has no published digest, so it gets a
+            sidecar hash written at download time and the log says UNPINNED
+            rather than letting the reader assume otherwise. An entry with no
+            recorded hash is refused. `audit PACKAGE` with no version is the
+            one query never cached, because it is the only one whose right
+            answer changes. make clean keeps cache/, distclean removes it;
+            there was no clean target before.
+      proves: 9 offline assertions against a fabricated cache directory on an
+            unresolvable host, plus attrs-26.1.0's published sdist against its
+            26.1.0 git tag: 130 files vs 129, 0 HIGH, exit 0, and a planted
+            .py in the real sdist is exactly 1 HIGH. 8 of 10 mutations of the
+            cache go red; the two survivors are recorded in the README.
+      also: every assertion is now passed, failed or skipped with a count, and
+            the three must add up to 72. Four degraded configurations
+            measured, all still printing 72 of 72. A skip that did not count
+            itself could drop nine xz assertions, every build-to-host.m4 one
+            among them, and print a total shaped like a full run.
 - [ ] 08 `--json` output, so findings are machine-readable for 09
 
 ### Milestone 2: the actual point

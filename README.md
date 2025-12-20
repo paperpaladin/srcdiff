@@ -11,6 +11,8 @@ $ python3 srcdiff.py audit attrs
 package : attrs 26.1.0
 sdist   : attrs-26.1.0.tar.gz
 repo    : github.com/python-attrs/attrs
+cache   : cf90b26d3c21d9da-attrs-26.1.0.tar.gz, 952055B, verified against its published sha256 d03ceb89cb32
+cache   : 88a0ba48035d41c5-26.1.0, 952198B, UNPINNED (ea97d5c2b587): no published digest for this URL, so this proves only that the entry has not changed on disk
 tag     : 26.1.0
 
 130 files in the sdist, 129 in the repo at 26.1.0
@@ -23,6 +25,13 @@ No suspicious findings. Divergence is all generated or expected.
 ```
 
 Standard library only. No `requests`, no `packaging`, no `diffoscope`.
+
+`make` or `make test` runs everything below. `make audit PKG=attrs VER=26.1.0`
+does one live package. `make clean` keeps `cache/`; `make distclean` removes
+it. `t/mkxzfixtures.sh` is deliberately not part of `make test`: it rebuilds
+the committed fixtures from upstream and needs 3MB of download, so it runs
+when the fixtures need regenerating and not otherwise. Those are all the
+targets and all the scripts.
 
 ## The actual problem
 
@@ -53,8 +62,10 @@ Exit 0 if nothing suspicious, 1 if HIGH or MEDIUM, 2 on error.
 
 ## Tests
 
-16 planted divergences, each checked for detection and correct bucket, plus a
-corpus of 20 real packages that must come back clean.
+16 planted divergences, each checked for detection and correct bucket, a
+corpus of 20 real packages that must come back clean, the download cache's
+refusal paths, and one published sdist against the git tag it claims to come
+from.
 
 ```
 $ make test
@@ -80,22 +91,55 @@ ok   corpus pip-26.2.1.dist-info: 882 files, 0 HIGH, exit 0
 ok   corpus pygments-2.21.0.dist-info: 693 files, 0 HIGH, exit 0
 ...
 ok   corpus: no package is red
-ok   corpus: 5942 comparisons, a substantial number (>= 4000)
+ok   corpus: 5945 comparisons, a substantial number (>= 4000)
 ok   planted .py in a corpus artifact is exactly 1 HIGH
 ok   ...and the corpus run goes red
 ok   planted tampered build-to-host.m4 is 1 HIGH-VENDORED
 ok   ...and that corpus run goes red too
+ok   cache: a pinned entry that verifies is served from disk
+ok   cache: a pinned entry whose bytes do not match the pin is refused
+ok   cache: an unpinned entry is served, and announced as UNPINNED
+ok   cache: an unpinned entry that changed on disk is refused
+ok   cache: an entry with no recorded hash is refused, not trusted
+ok   cache: an unversioned metadata query is not served from the cache
+ok   cache: two URLs with the same basename get different entries
+ok   cache: a download writes the entry and its recorded hash
+ok   cache: ...and the next read verifies against it with no request
+live pair: attrs-26.1.0 sdist 952055B (pinned), git tag 952198B (unpinned)
+ok   live pair: file counts on both sides
+ok   live pair: 0 HIGH, 0 HIGH-VENDORED, 0 MEDIUM, exit 0
+ok   live pair: a planted .py in the real sdist is exactly 1 HIGH
+ok   live pair: ...and that run goes red
+ok   live pair: a warm cache serves the sdist with no network request
+ok   live pair: ...and the tag tarball too, announced as UNPINNED
+...
 
-56 passed, 0 failed
+72 passed, 0 failed, 0 skipped  (budget 72/72)
 ```
+
+**The budget is the point of that last line.** Every assertion has to end up
+passed, failed or skipped with a count, and the three have to add up to 72. A
+skip that does not count itself shrinks the denominator while the green line
+keeps its shape, which is how a run that checked half of what it used to
+reports the same way as a full one. Measured in four degraded
+configurations: no xz fixtures gives 63 passed and 9 skipped, no corpus gives
+46 and 26, no network on a cold cache gives 66 and 6, and all three at once
+gives 31 and 41. Every one of them still prints 72 of 72, and every one exits
+0, because a skip is not a failure.
+
+A lone clone with no sibling repositories beside it runs all 72. srcdiff reads
+nothing outside its own directory, so there is nothing for it to report as
+unchecked on that account.
 
 A detector nobody has watched fail is not evidence, so every suppression rule has
 a test proving it suppresses the benign case, and the code-shaped cases have
 tests proving they survive it. `build-to-host.m4` and `build-to-host.sh`: the
 actual xz filenames, are in there.
 
-The offline `compare` mode exists so these tests need no network: it takes two
-local archives and does the same comparison.
+The offline `compare` mode is what most of this runs through: it takes two
+local archives and does the same comparison. The live pair at the end is the
+one part that needs the network, once, and after that it reads `cache/`; with
+neither it skips its six assertions by name and the budget still reads 72.
 
 ## The clean corpus: the false positives, counted
 
@@ -112,10 +156,19 @@ corpus:    1 dropped, editable install, no shipped tree
 corpus:    9 dropped, fewer than 10 files outside .dist-info
 corpus:   13 dropped, ships compiled objects
 corpus: 3787 corpus files re-hashed against their publisher manifest, 0 mismatches
-corpus totals: 20 packages, 5942 file comparisons
+corpus totals: 20 packages, 5945 file comparisons
 corpus totals: HIGH 0, HIGH-VENDORED 0, MEDIUM 0
-corpus totals, lower severity: artifact-only-data 151, generated 2135
+corpus totals, lower severity: artifact-only-data 151, generated 2138
 ```
+
+Those counts are from a run on 2 November 2026 and they move with the host.
+The README said 5942 and 2135 for a fortnight while a live run printed 5945
+and 2138: three more `.pyc` files had been compiled into the corpus trees in
+the meantime, which lands in `generated` and in the comparison total
+together. The suite asserts a floor of 4000 rather than the exact figure,
+because the exact figure is a property of this machine, and it prints the
+live number so the drift is visible instead of being something only a careful
+reader of two documents would notice.
 
 **Where it comes from.** Installed Python distributions in a `site-packages`
 directory on this machine: pip, pygments, tzdata, pytz, reportlab,
@@ -172,12 +225,15 @@ from "finds nothing at all", so the sensitivity was measured by mutating
 
 | mutation | corpus |
 |---|---|
-| `is_code()` forced True, the flags-everything failure | **red**, all 20 packages, 151 HIGH |
-| `is_code()` forced False, HIGH can never fire | **red**, the planted cases fail |
+| `is_code()` forced True, the flags-everything failure | **red**, all 20 packages, 151 HIGH, 26 failed assertions |
+| `is_code()` forced False, HIGH can never fire | **red**, 9 failed assertions |
 | `".pyc"` added to `CODE_EXT` | green |
 | the `\.pyc$` rule deleted from `GENERATED` | green |
 
-The last two are the honest limitation. The 2135 `.pyc` files are held back
+Re-measured 2 November 2026. Both green rows are still green and both red
+rows still red, with the counts above.
+
+The last two are the honest limitation. The 2138 `.pyc` files are held back
 from HIGH by the suppression rule *and* by not having a code extension, and
 either alone is enough, so a clean corpus run is no evidence at all about the
 `.pyc` rule. The first two are why the section is worth running: the
@@ -190,6 +246,101 @@ must produce exactly 1 HIGH and turn the run red, and the host's real
 `/usr/share/aclocal/build-to-host.m4` with its serial intact and a comment
 appended, which must produce exactly 1 HIGH-VENDORED. Same technique as
 `t/mkxzfixtures.sh`, no payload of any kind.
+
+## The download cache, and what it is worth
+
+Fetched archives are kept in `cache/` so a re-run does not re-fetch. That is
+also the part worth being careful about, because a cache changes what the
+suite measures, and three things go wrong if it is treated as plumbing.
+
+**A cache entry is re-hashed on every read, not checked once on download.** A
+file sitting on disk under the right name is not evidence of anything: that
+description fits a stale file nobody has noticed exactly as well as it fits a
+cache. So every read hashes the bytes, and there are two strengths of answer:
+
+- the sdist is pinned to the sha256 PyPI publishes for that exact file. An
+  authority srcdiff does not control, and a mismatch is an error that names
+  both digests and refuses to repair itself, because different bytes under a
+  pinned name is the thing a pin exists to catch.
+- the git tag tarball has no pin, because codeload publishes no digest for it
+  and does not promise byte-identical output for the same tag. It gets a
+  sidecar hash written at download time, which catches an entry that changed
+  on disk afterwards and establishes nothing at all about whether the original
+  download was the right bytes. The log prints `UNPINNED` with that
+  distinction spelled out, every read, in the place a reader would otherwise
+  see the word "cache" and think "verified".
+
+An entry with no recorded hash is refused rather than used, which is the case
+that otherwise swallows the whole scheme: delete one sidecar and the entry it
+described goes back to being trusted for being present.
+
+One URL is deliberately never cached. `audit PACKAGE` with no version asks
+what the latest release is, and that is the only question here whose right
+answer changes, so a cache hit would audit whatever was current the first time
+anyone ran it.
+
+**An absent cache is a loud skip with a count, and the suite's total does not
+drop.** If the live pair is neither cached nor fetchable the six assertions it
+owns are skipped by name, with what they would have covered, and the budget
+line still reads 72. The alternative is the shape recorded repeatedly in
+`projects/METHOD.md`: a missing corpus producing a green zero, which reads the
+same as a full run.
+
+**`make clean` keeps it; `make distclean` removes it.** 1.9MB for the attrs
+sdist and its tag tarball, which `clean` has no business throwing away, and
+`distclean` does. srcdiff had no `clean` target at all before this, so there
+was nothing to correct; `sha2` is where that bit, with a `clean` discarding
+5.4MB of downloaded CAVP vectors every run while its README said it preserved
+them.
+
+### A real artifact against a real repository
+
+The cache is what makes this affordable on every run, and it is the reason the
+item was worth doing rather than being plumbing. `attrs-26.1.0`'s published
+sdist is compared against the `26.1.0` tag of `github.com/python-attrs/attrs`:
+130 files against 129, 0 HIGH, 0 HIGH-VENDORED, 0 MEDIUM, exit 0. A planted
+`.py` in the real sdist produces exactly 1 HIGH and turns the run red, so the
+pair can go red and is not another clean-only measurement.
+
+That is the second place in this suite where a real artifact meets a real
+repository, and the first one on the path `audit` actually takes. The corpus
+below compares a filesystem against a publisher manifest, and the xz fixtures
+are one autotools project.
+
+### What the cache is tested against
+
+Nine assertions, all of them offline. `example.invalid` does not resolve, by
+RFC 2606, so an assertion that gets its bytes back got them from disk and the
+network cannot have quietly supplied them instead.
+
+| mutation of `srcdiff.py` | result |
+|---|---|
+| the pin comparison in `verify_cached` deleted | **red**, 1 assertion |
+| the sidecar comparison deleted | **red**, 1 |
+| a missing sidecar treated as acceptable | **red**, 1 |
+| `UNPINNED` in the log replaced with `verified` | **red**, 3 |
+| `fetch` never reads the cache | **red**, 8 |
+| `fetch` writes the entry but not its sidecar | **red**, 2 |
+| unversioned metadata cached like everything else | **red**, 1 |
+| the url digest dropped from the cache entry name | **red**, 1 |
+| `skip()` not adding to the skipped count | green by default, **red** in any degraded run |
+| the `.part` file and `os.replace` dropped | green |
+
+Two of those need recording rather than celebrating. `skip()` not counting is
+invisible on a healthy machine, because nothing skips, and the run that
+catches it is a degraded one: with the corpus pointed at an empty directory it
+prints `budget 46/72` and fails. The atomic rename survives because the window
+it closes is an interrupted download, which the suite has no way to produce;
+it stays because the failure it prevents is a cache entry whose sidecar
+matches half a file.
+
+Writing those found two harness defects of the kind `METHOD.md` warns about. A
+mutant that stopped reading the cache reached for DNS inside an assertion and
+died in a traceback, so the harness never printed its counters and the
+mutation scored as nothing happening rather than as the eight red lines it
+actually is. A mutant that stopped writing sidecars died the same way on its
+own missing sidecar. Both helpers now return the error as a value, so a crash
+reports as a failed assertion instead of taking the run with it.
 
 ## The xz test, and what it proved wrong
 
@@ -283,15 +434,19 @@ signature verification, and the bulk mode that walks the top N packages and
 reports aggregate findings. That last one is the point of the project and it is
 the next milestone.
 
-The false-positive rate is measured over twenty packages and one real release
-tarball, which is not many. Both measurements are also narrower than they
-sound: the corpus compares a filesystem against a publisher manifest rather
-than an artifact against a repository, and the xz pair is a single autotools
-project. Every download still happens on every run, so nothing larger is
-affordable until the on-disk cache in plan item 07 exists. Until then the
-honest statement is: 1 false positive on the one real artifact-and-repository
-pair available, 0 on 5942 manifest-checked comparisons, and no measurement at
-all of the rate across the PyPI population.
+The false-positive rate is measured over twenty packages, one real release
+tarball and one published sdist against its git tag, which is not many. Two
+of the three are narrower than they sound: the corpus compares a filesystem
+against a publisher manifest rather than an artifact against a repository, and
+the xz pair is a single autotools project. The honest statement is 1 false
+positive on the xz release, 0 on attrs-26.1.0, 0 on 5945 manifest-checked
+comparisons, and no measurement at all of the rate across the PyPI
+population.
+
+The downloads are cached now, which is what the next step needs: bulk mode
+walks a thousand packages and cannot re-fetch two archives per package per
+run. What is still missing for it is `--json` output and tag resolution that
+reads the commit an sdist claims rather than guessing a tag spelling.
 
 ## License
 

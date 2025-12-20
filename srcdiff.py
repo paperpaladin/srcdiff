@@ -12,6 +12,10 @@ Standard library only. No requests, no packaging, no diffoscope.
     srcdiff compare SDIST.tar.gz REPO.tar.gz     offline, two local archives
     srcdiff audit PACKAGE [VERSION]              fetch both from PyPI + GitHub
 
+Fetched archives are cached on disk and re-hashed on every read: a pinned
+sdist against the sha256 PyPI publishes for it, anything unpinned against a
+sidecar written at download time, which is a weaker claim and says so.
+
 Exit 0 if nothing suspicious, 1 if something is, 2 on error.
 """
 import argparse
@@ -363,23 +367,118 @@ def report(findings, verbose=False):
 
 
 # ------------------------------------------------------------------ network side
+#
+# Downloads are kept on disk so a re-run does not re-fetch. A cache entry that
+# is merely PRESENT is not a cache, it is a stale file nobody has looked at, so
+# the bytes are re-hashed on every read and never once trusted for being there:
+#
+#   a pin was passed -> the bytes must equal it. PyPI publishes the sha256 of
+#                       every sdist it serves, so the pin comes from an
+#                       authority this tool does not control, and a mismatch is
+#                       an error rather than a warning.
+#   no pin           -> the bytes are hashed against a sidecar written when the
+#                       file was first downloaded. That catches an entry that
+#                       changed underneath us and says nothing whatever about
+#                       whether the original download was the right bytes, so
+#                       the line it prints says UNPINNED and the difference
+#                       stays visible in the log.
+#
+# A codeload.github.com tag tarball is unpinned by necessity, not by omission:
+# GitHub publishes no digest for it and does not promise byte-identical output
+# for the same tag, so there is no pin to record.
+#
+# An entry with no sidecar at all is refused instead of used. The whole reason
+# to verify is that a file on disk under the right name proves nothing, and an
+# unhashed entry is exactly that file.
 
-def fetch(url):
+CACHE_DIR = os.environ.get("SRCDIFF_CACHE") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "cache")
+
+
+def cache_entry(url):
+    """Where a URL's bytes live. The digest prefix keeps two URLs that end in
+    the same filename apart; the suffix is for whoever has to read `ls`."""
+    base = re.sub(r"[^A-Za-z0-9._-]", "_", url.rsplit("/", 1)[-1])[:60]
+    stem = hashlib.sha256(url.encode()).hexdigest()[:16]
+    return os.path.join(CACHE_DIR, stem + "-" + base if base else stem)
+
+
+def verify_cached(path, data, want_sha):
+    """Re-hash a cache entry. Returns the line to print, or refuses."""
+    got = sha(data)
+    if want_sha:
+        if got != want_sha:
+            raise SystemExit(
+                f"srcdiff: cached {os.path.basename(path)} does not match its pin\n"
+                f"  on disk  {got}\n  pinned   {want_sha}\n"
+                f"  The pin names one file. Different bytes under that name is"
+                f" the thing a pin exists to catch, so this is not repaired"
+                f" automatically: delete {path} and run again.")
+        return f"verified against its published sha256 {got[:12]}"
+
+    side = path + ".sha256"
+    try:
+        with open(side) as fh:
+            recorded = fh.read().strip()
+    except OSError:
+        raise SystemExit(
+            f"srcdiff: cached {os.path.basename(path)} has no recorded hash\n"
+            f"  {side} is missing, so there is nothing to check these bytes"
+            f" against and being on disk is not evidence. Delete {path}.")
+    if got != recorded:
+        raise SystemExit(
+            f"srcdiff: cached {os.path.basename(path)} changed since it was"
+            f" downloaded\n  on disk  {got}\n  recorded {recorded}\n"
+            f"  Delete {path} and run again.")
+    return (f"UNPINNED ({got[:12]}): no published digest for this URL, so"
+            f" this proves only that the entry has not changed on disk")
+
+
+def fetch(url, want_sha=None, cache=True):
+    path = cache_entry(url) if cache else None
+
+    if path and os.path.isfile(path):
+        with open(path, "rb") as fh:
+            data = fh.read()
+        note = verify_cached(path, data, want_sha)
+        print(f"cache   : {os.path.basename(path)}, {len(data)}B, {note}")
+        return data
+
     req = urllib.request.Request(url, headers={"User-Agent": "srcdiff/0.1"})
     with urllib.request.urlopen(req, timeout=30) as resp:
-        return resp.read()
+        data = resp.read()
+    if want_sha and sha(data) != want_sha:
+        raise SystemExit(
+            f"srcdiff: {url} does not match its published sha256\n"
+            f"  downloaded {sha(data)}\n  published  {want_sha}")
+    if path:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        # The sidecar goes down before the entry it describes, and the entry
+        # arrives by rename, so an interrupted fetch cannot leave a cache
+        # entry with no hash or a half-written one with a hash that matches.
+        with open(path + ".sha256", "w") as fh:
+            fh.write(sha(data) + "\n")
+        tmp = path + ".part"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+        print(f"fetched : {url}, {len(data)}B, cached as {os.path.basename(path)}")
+    return data
 
 
 def pypi_metadata(package, version=None):
     url = (f"https://pypi.org/pypi/{package}/json" if version is None
            else f"https://pypi.org/pypi/{package}/{version}/json")
-    return json.loads(fetch(url))
+    # An unversioned query asks "what is the latest release", which is the one
+    # question a cache must not answer from last week.
+    return json.loads(fetch(url, cache=version is not None))
 
 
 def find_sdist(meta):
     for entry in meta["urls"]:
         if entry["packagetype"] == "sdist":
-            return entry["url"], entry["filename"]
+            return (entry["url"], entry["filename"],
+                    (entry.get("digests") or {}).get("sha256"))
     raise SystemExit("srcdiff: this release has no sdist, only wheels")
 
 
@@ -436,14 +535,14 @@ def fetch_tag(owner, repo, version):
 def cmd_audit(args):
     meta = pypi_metadata(args.package, args.version)
     version = meta["info"]["version"]
-    sdist_url, sdist_name = find_sdist(meta)
+    sdist_url, sdist_name, sdist_sha = find_sdist(meta)
     owner, repo = find_github(meta)
 
     print(f"package : {args.package} {version}")
     print(f"sdist   : {sdist_name}")
     print(f"repo    : github.com/{owner}/{repo}")
 
-    sdist_bytes = fetch(sdist_url)
+    sdist_bytes = fetch(sdist_url, sdist_sha)
     repo_bytes, tag = fetch_tag(owner, repo, version)
     print(f"tag     : {tag}\n")
 
@@ -461,7 +560,10 @@ def cmd_compare(args):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(
+        description=__doc__.split("\n")[0],
+        epilog=f"downloads are cached in {CACHE_DIR}, re-hashed on every read,"
+               f" and kept through `make clean`. SRCDIFF_CACHE moves it.")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="list suppressed categories instead of counting them")
     sub = ap.add_subparsers(dest="cmd", required=True)
