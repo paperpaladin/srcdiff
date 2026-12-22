@@ -119,7 +119,19 @@ provenance verification. That is a different tool.
             measured, all still printing 72 of 72. A skip that did not count
             itself could drop nine xz assertions, every build-to-host.m4 one
             among them, and print a total shaped like a full run.
-- [ ] 08 `--json` output, so findings are machine-readable for 09
+- [x] 08 `--json` output, so findings are machine-readable for 09
+      done: `--json` prints one object on stdout, progress lines go to
+            stderr through a single redirect in main(), exit status as
+            before. Every bucket is present, empty ones included, and each
+            finding is {path, detail}, the path matched against the archives'
+            own file lists because a path can contain the two spaces
+            classify() uses as a separator.
+      proves: 6 assertions against the -v text report of the same planted
+            pair, budget 72 -> 78. Five mutants, each watched red on its own
+            check: splitting at two spaces, no stderr redirect, a dropped
+            finding, a missing empty bucket, and omitting every empty bucket.
+            The authority is Python's json parser plus the text report, which
+            is agreement between two renderings, not an outside oracle.
 
 ### Milestone 2: the actual point
 

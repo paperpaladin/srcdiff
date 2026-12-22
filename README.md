@@ -60,6 +60,24 @@ Findings are bucketed:
 
 Exit 0 if nothing suspicious, 1 if HIGH or MEDIUM, 2 on error.
 
+`--json` (before the subcommand) prints the same findings as one JSON object
+on stdout and sends every progress line to stderr. The exit status does not
+change. Every bucket above is present, empty ones as `[]`, and nothing is
+suppressed. Each finding is `{"path": ..., "detail": ...}`, with `detail`
+null when the text report shows only the path. The path is matched against the
+archives' own file lists rather than split off at the first two spaces, since a
+path can contain two spaces.
+
+```
+$ python3 srcdiff.py --json compare artifact.tar.gz repo.tar.gz 2>/dev/null
+{"artifact_files": 4, "findings": {"HIGH": [{"detail": null, "path": "src/evil.py"}], ...},
+ "mode": "compare", "repo_files": 3, "suspicious": 3, "unverifiable": 0, ...}
+```
+
+The suite holds `--json` to the `-v` text report of the same run: the same
+findings, the same split, the same exit code. That is a check that the two
+renderings agree, not an outside authority, and it claims no more.
+
 ## Tests
 
 16 planted divergences, each checked for detection and correct bucket, a
@@ -445,8 +463,9 @@ population.
 
 The downloads are cached now, which is what the next step needs: bulk mode
 walks a thousand packages and cannot re-fetch two archives per package per
-run. What is still missing for it is `--json` output and tag resolution that
-reads the commit an sdist claims rather than guessing a tag spelling.
+run. `--json` gives it findings it can aggregate. What is still missing is tag
+resolution that reads the commit an sdist claims rather than guessing a tag
+spelling.
 
 ## License
 
