@@ -19,6 +19,7 @@ sidecar written at download time, which is a weaker claim and says so.
 Exit 0 if nothing suspicious, 1 if something is, 2 on error.
 """
 import argparse
+import contextlib
 import hashlib
 import os
 import io
@@ -366,6 +367,49 @@ def report(findings, verbose=False):
     return 1 if suspicious else 0
 
 
+def split_item(item, paths):
+    """(path, detail) for one finding line.
+
+    classify() appends a detail to the path after two spaces, but a path can
+    contain two spaces itself, so splitting on them could cut a real path in
+    half. Every item starts with a path both archives were read for; take the
+    longest one that the item is, or that is followed by the separator."""
+    best = None
+    for p in paths:
+        if (item == p or item.startswith(p + "  ")) and (
+                best is None or len(p) > len(best)):
+            best = p
+    if best is None:                    # cannot happen; say so rather than guess
+        raise SystemExit(f"srcdiff: no archive path matches finding {item!r}")
+    return best, (item[len(best) + 2:] or None)
+
+
+def json_report(findings, paths, info):
+    """The same findings as report(), as one JSON object on stdout.
+
+    Every category in SEVERITY_ORDER is present, empty or not, so a consumer
+    aggregating many runs (PLAN 09) never has to tell "absent" from "none".
+    Nothing is suppressed: -v only changes the text report."""
+    out = dict(info)
+    out["findings"] = {
+        key: [dict(zip(("path", "detail"), split_item(i, paths)))
+              for i in findings.get(key, [])]
+        for key, _ in SEVERITY_ORDER}
+    out["suspicious"] = sum(len(out["findings"][k])
+                            for k in ("HIGH-VENDORED", "HIGH", "MEDIUM"))
+    out["unverifiable"] = len(out["findings"]["vendored-unverifiable"])
+    json.dump(out, sys.__stdout__, indent=1, sort_keys=True)
+    sys.__stdout__.write("\n")
+    return 1 if out["suspicious"] else 0
+
+
+def finish(args, artifact, source, info):
+    findings = classify(artifact, source)
+    if args.json:
+        return json_report(findings, set(artifact) | set(source), info)
+    return report(findings, args.verbose)
+
+
 # ------------------------------------------------------------------ network side
 #
 # Downloads are kept on disk so a re-run does not re-fetch. A cache entry that
@@ -549,14 +593,19 @@ def cmd_audit(args):
     artifact = read_archive(sdist_bytes, "sdist")
     source = read_archive(repo_bytes, "repo tarball")
     print(f"{len(artifact)} files in the sdist, {len(source)} in the repo at {tag}")
-    return report(classify(artifact, source), args.verbose)
+    return finish(args, artifact, source, {
+        "mode": "audit", "package": args.package, "version": version,
+        "sdist": sdist_name, "repo": f"github.com/{owner}/{repo}", "tag": tag,
+        "artifact_files": len(artifact), "repo_files": len(source)})
 
 
 def cmd_compare(args):
     artifact = read_archive(args.artifact, args.artifact)
     source = read_archive(args.repo, args.repo)
     print(f"{len(artifact)} files in the artifact, {len(source)} in the repo")
-    return report(classify(artifact, source), args.verbose)
+    return finish(args, artifact, source, {
+        "mode": "compare", "artifact": args.artifact, "repo": args.repo,
+        "artifact_files": len(artifact), "repo_files": len(source)})
 
 
 def main():
@@ -566,6 +615,9 @@ def main():
                f" and kept through `make clean`. SRCDIFF_CACHE moves it.")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="list suppressed categories instead of counting them")
+    ap.add_argument("--json", action="store_true",
+                    help="print the findings as one JSON object on stdout;"
+                         " progress lines go to stderr. Exit status unchanged")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     c = sub.add_parser("compare", help="compare two local archives, no network")
@@ -579,6 +631,12 @@ def main():
     a.set_defaults(fn=cmd_audit)
 
     args = ap.parse_args()
+    if args.json:
+        # Every progress line (cache, fetched, package, counts) is a plain
+        # print. Sending them all to stderr keeps stdout one parseable
+        # document without threading a flag through each of them.
+        with contextlib.redirect_stdout(sys.stderr):
+            return args.fn(args)
     return args.fn(args)
 
 
