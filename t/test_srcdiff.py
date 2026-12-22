@@ -14,7 +14,9 @@ import contextlib
 import csv
 import hashlib
 import io
+import json
 import os
+import re
 import site
 import subprocess
 import sys
@@ -48,7 +50,7 @@ skipped = 0
 # xz section could drop nine assertions, including every build-to-host.m4
 # one, and still print a total that looked like a full run. Update this
 # number when adding or removing a case; it is checked at the bottom.
-ASSERTIONS = 72
+ASSERTIONS = 78
 
 
 def make_tar(path, files, root):
@@ -932,6 +934,71 @@ for argv, want, label in [
     if want == 2:
         truthy("...and %s says what went wrong, with no traceback" % label,
                "srcdiff:" in r.stderr and "Traceback" not in r.stderr)
+
+# --json (PLAN 08). The authority on "is it JSON" is Python's own parser; the
+# authority on "are these the findings" is the text report of the same run,
+# with -v so nothing is suppressed. Comparing the two renderings is weaker than
+# an outside oracle and only claims what it checks: that --json neither drops,
+# adds, nor re-splits a finding the text report shows, and keeps the exit code.
+print()
+_JA = {**BASE, "src/demo/core.py": b"def run():\n    return 7\n",
+       "src/demo/evil.py": b"import os\n",
+       "src/a  b.py": b"x = 2\n", "data.bin": b"\x01"}
+_JR = {**BASE, "src/a  b.py": b"x = 1\n", "data.bin": b"\x00"}
+
+
+def _both(art, rep):
+    with tempfile.TemporaryDirectory() as td:
+        a, r = Path(td) / "a.tar.gz", Path(td) / "r.tar.gz"
+        make_tar(a, art, "demo-1.0")
+        make_tar(r, rep, "demo-1.0")
+        base = [sys.executable, str(SRCDIFF)]
+        t = subprocess.run(base + ["-v", "compare", str(a), str(r)],
+                           capture_output=True, text=True)
+        j = subprocess.run(base + ["--json", "compare", str(a), str(r)],
+                           capture_output=True, text=True)
+    return t, j
+
+
+def _text_findings(out):
+    got, key = {}, None
+    for line in out.splitlines():
+        m = re.match(r"^  (\S+): ", line)
+        if m and not line.startswith("   "):
+            key = m.group(1)
+            got[key] = []
+        elif key and line.startswith("      ") and not line.startswith(
+                "      ... and"):
+            got[key].append(line[6:])
+        elif not line.strip():
+            key = None
+    return got
+
+
+_t, _j = _both(_JA, _JR)
+try:
+    _doc = json.loads(_j.stdout)
+except ValueError as exc:
+    _doc = None
+    print("       stdout was: %r (%s)" % (_j.stdout[:200], exc))
+truthy("--json: stdout is exactly one JSON document, progress on stderr",
+       _doc is not None and "files in the artifact" in _j.stderr)
+eq("--json: same exit code as the text report", _j.returncode, _t.returncode)
+_jf = {k: [i["path"] + ("  " + i["detail"] if i["detail"] else "")
+           for i in v] for k, v in (_doc or {}).get("findings", {}).items()
+       if v}
+eq("--json: every finding of the -v text report, and nothing else",
+   _jf, _text_findings(_t.stdout))
+eq("--json: every category present, empty ones included",
+   sorted((_doc or {}).get("findings", {})),
+   sorted(k for k, _ in srcdiff.SEVERITY_ORDER))
+eq("--json: a path with two spaces in it is not split at them",
+   [(i["path"], i["detail"] is not None)
+    for i in (_doc or {}).get("findings", {}).get("MEDIUM", [])
+    if "a  b" in i["path"]], [("src/a  b.py", True)])
+eq("--json: suspicious is HIGH + HIGH-VENDORED + MEDIUM, as the text says",
+   (_doc or {}).get("suspicious"),
+   int(re.search(r"^(\d+) suspicious", _t.stdout, re.M).group(1)))
 
 # The totals are computed and printed in one place, after every counter has
 # settled. An earlier version of this shape elsewhere in the collection
